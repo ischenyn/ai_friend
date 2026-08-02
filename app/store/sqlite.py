@@ -1,0 +1,166 @@
+"""结构化存储 DAO。§5.1:所有 SQL 都在这里,nodes 不含存储细节。
+
+同步 sqlite3 + WAL。QPS 0.1(§1.4),异步驱动带来的全部是复杂度;
+在 asyncio 里用 asyncio.to_thread 包一层即可。
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+from app.config import settings
+
+SCHEMA = Path(__file__).parent / "schema.sql"
+
+# 会话切分与结算触发必须共用这一个常量。
+# 若切分用 30min 而 §6.3 结算用别的值,会出现"结算完又往该 session 塞消息"的
+# 脏数据,且极难发现。
+SESSION_GAP_SEC = 30 * 60
+
+
+def connect(path: Path | None = None) -> sqlite3.Connection:
+    p = settings.resolve(path or settings.db_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(p, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+@contextmanager
+def tx(path: Path | None = None) -> Iterator[sqlite3.Connection]:
+    """一次事务。§6.2 的 persist 要求 messages×2 + generations×1 一并提交。"""
+    conn = connect(path)
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
+def init_db(path: Path | None = None) -> None:
+    with tx(path) as conn:
+        conn.executescript(SCHEMA.read_text(encoding="utf-8"))
+
+
+# --- 会话 -------------------------------------------------------------------
+
+
+def current_session(conn: sqlite3.Connection, now: int | None = None) -> int:
+    """取当前会话,超过 SESSION_GAP_SEC 无消息则新建。
+
+    以最后一条消息的时间为准而非 sessions.end_ts——end_ts 由链路 B 结算时才写,
+    用它判断会导致未结算的会话永远续下去。
+    """
+    now = now or int(time.time())
+    row = conn.execute(
+        """
+        SELECT s.id, COALESCE(MAX(m.ts), s.start_ts) AS last_ts
+        FROM sessions s LEFT JOIN messages m ON m.session_id = s.id
+        GROUP BY s.id ORDER BY s.id DESC LIMIT 1
+        """
+    ).fetchone()
+    if row and now - row["last_ts"] <= SESSION_GAP_SEC:
+        return int(row["id"])
+    cur = conn.execute("INSERT INTO sessions (start_ts) VALUES (?)", (now,))
+    return int(cur.lastrowid)
+
+
+# --- 消息 -------------------------------------------------------------------
+
+
+def add_message(
+    conn: sqlite3.Connection, session_id: int, role: str, content: str, ts: int | None = None
+) -> int:
+    cur = conn.execute(
+        "INSERT INTO messages (session_id, role, content, ts) VALUES (?,?,?,?)",
+        (session_id, role, content, ts or int(time.time())),
+    )
+    return int(cur.lastrowid)
+
+
+def load_recent_messages(conn: sqlite3.Connection, limit: int = 400) -> list[dict[str, str]]:
+    """取最近 limit 条,时间正序。
+
+    偏离 §5.1 的 `load_recent_messages(budget)` 签名:字符预算归 prompt.builder 独有。
+    两处都做截断意味着两个可能不一致的真源,而窗口大小直接决定她记得多少,
+    这类不一致查起来极痛苦。这里只做行数上限以防表长大后全表扫描。
+    limit 需大于填满 3000 字符所需的条数(实测约 350 条)。
+
+    §9.3 的改写直接覆盖 content,因此读取侧无需关心 revised 标记。
+    """
+    rows = conn.execute(
+        "SELECT role, content FROM messages ORDER BY id DESC LIMIT ?", (limit,)
+    ).fetchall()
+    return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+
+
+# --- 人设卡版本 -------------------------------------------------------------
+
+
+def sync_persona(conn: sqlite3.Connection, content: str) -> int:
+    """persona.md 是唯一真源;内容变了就留一个新版本,否则复用当前版本号。
+
+    generations.persona_version 靠它定位"这条回复是哪一版人格生成的",
+    没有它,阶段二无法按人设卡版本分组清洗数据(§10)。
+    """
+    row = conn.execute("SELECT version, content FROM persona ORDER BY version DESC LIMIT 1").fetchone()
+    if row and row["content"] == content:
+        return int(row["version"])
+    cur = conn.execute(
+        "INSERT INTO persona (content, created_at) VALUES (?,?)", (content, int(time.time()))
+    )
+    return int(cur.lastrowid)
+
+
+# --- 生成快照 ---------------------------------------------------------------
+
+
+def save_generation(
+    conn: sqlite3.Connection,
+    *,
+    message_id: int,
+    prompt_messages: list[dict[str, str]],
+    reply: str,
+    model: str,
+    persona_version: int | None,
+    ts: int | None = None,
+) -> int:
+    """§9.1:prompt 含当时的记忆/关系/心情状态,事后无法重建,必须生成同刻落库。
+
+    文档把本表排在 M2,这里提前到 M1——M1 到 M2 之间的对话否则会永久失去可标注性,
+    而这正是 §12.2 要求「M2 前置于 M3」时担心的那件事。
+    """
+    cur = conn.execute(
+        """
+        INSERT INTO generations (message_id, prompt_json, reply, model, persona_version, ts)
+        VALUES (?,?,?,?,?,?)
+        """,
+        (
+            message_id,
+            json.dumps(prompt_messages, ensure_ascii=False),
+            reply,
+            model,
+            persona_version,
+            ts or int(time.time()),
+        ),
+    )
+    return int(cur.lastrowid)
+
+
+def stats(conn: sqlite3.Connection) -> dict[str, Any]:
+    """给 /stats 之类的自检用。"""
+    q = lambda sql: conn.execute(sql).fetchone()[0]  # noqa: E731
+    return {
+        "sessions": q("SELECT COUNT(*) FROM sessions"),
+        "messages": q("SELECT COUNT(*) FROM messages"),
+        "generations": q("SELECT COUNT(*) FROM generations"),
+        "preferences": q("SELECT COUNT(*) FROM preferences"),
+        "persona_version": q("SELECT COALESCE(MAX(version), 0) FROM persona"),
+    }

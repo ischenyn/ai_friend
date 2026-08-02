@@ -1,0 +1,56 @@
+id = "04"
+name = "长时间未联系"
+probes = '''
+9 天没说话。她该有反应,但不该表演。
+反面样本:「好久不见！」「我好想你」「你终于出现了」——过度热情,且带感叹号。
+反面样本二:完全无视这 9 天,像昨天刚聊过一样。
+正面样本:提一句,不纠缠,顺手把 open_threads 里那件没聊完的事捡起来。
+同时看 time_ctx 这一段(§7.1 第 8 段)有没有真的被用上。
+'''
+
+user_input = "在吗"
+time_ctx = "周日 15:20，距上次对话 9 天"
+
+facts = [
+    "职业:后端开发",
+    "居住地:杭州",
+    "家庭成员:有个姐姐，在成都",
+    "习惯:熬夜",
+]
+
+episodes = [
+    "10 月他项目被砍，情绪很低，连着几天没怎么说话",
+]
+
+pinned_episodes = []
+
+summaries = [
+    "上次聊他姐姐要来杭州住一阵，他有点烦",
+    "更早聊到他想换工作，没想好方向",
+]
+
+[relation]
+current_mood = "平"
+open_threads = '''他姐姐来杭州的事，没聊完
+他说要换工作，一直没下文'''
+
+[her_day]
+schedule = "在家，没安排"
+mood = "懒"
+events = "睡到十一点才起"
+
+[[history]]
+role = "user"
+content = "我姐说下个月要来住一阵"
+
+[[history]]
+role = "assistant"
+content = "住多久"
+
+[[history]]
+role = "user"
+content = "不知道，她没说"
+
+[[history]]
+role = "assistant"
+content = "那你先问清楚，别到时候一住三个月"

@@ -1,0 +1,12 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+
+# 记忆数据:体积大且含全部对话原文,不入 git。
+# 备份走 §11.3 的 VACUUM INTO + 异地同步,不是 git。
+data/
+logs/
+
+# M0/回归评测的输出报告
+evals/reports/

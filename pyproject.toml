@@ -4,9 +4,12 @@ version = "0.1.0"
 description = "单用户 AI 伴侣系统"
 requires-python = ">=3.12"
 dependencies = [
+    "langgraph>=0.2.60",
+    "langgraph-checkpoint-sqlite>=2.0",
     "openai>=1.60",
     "pydantic>=2.9",
     "pydantic-settings>=2.6",
+    "tzdata>=2026.3",
 ]
 
 [project.optional-dependencies]

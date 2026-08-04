@@ -101,6 +101,16 @@ def load_recent_messages(conn: sqlite3.Connection, limit: int = 400) -> list[dic
     return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
 
 
+def last_message_ts(conn: sqlite3.Connection) -> int | None:
+    """最后一条消息的时间,无消息返回 None。
+
+    供 §7.1 第 8 段的"距上次对话"使用。不能并进 load_recent_messages——
+    那个函数的返回值直接进 messages 数组,不能带 ts 字段。
+    """
+    row = conn.execute("SELECT MAX(ts) AS t FROM messages").fetchone()
+    return int(row["t"]) if row and row["t"] is not None else None
+
+
 # --- 人设卡版本 -------------------------------------------------------------
 
 

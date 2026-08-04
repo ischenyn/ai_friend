@@ -47,6 +47,7 @@ class ChatState(TypedDict, total=False):
     user_input: str
     session_id: int
     history: list[dict[str, str]]
+    last_ts: int | None      # 上一条消息的时间,供 time_ctx 算"距上次对话"
     system: str
     prompt: list[dict[str, str]]
     reply: str
@@ -54,19 +55,42 @@ class ChatState(TypedDict, total=False):
     meta: dict[str, Any]
 
 
-def time_ctx(now: datetime | None = None) -> str:
-    """§7.1 第 8 段。她需要知道现在几点(深夜/工作日会改变她的反应)。"""
+def _humanize_gap(sec: int) -> str:
+    if sec < 3600:
+        return f"{sec // 60}分钟前"
+    if sec < 86400:
+        return f"{sec // 3600}小时前"
+    return f"{sec // 86400}天前"
+
+
+def time_ctx(now: datetime | None = None, last_ts: int | None = None) -> str:
+    """§7.1 第 8 段:时间 / 距上次对话。
+
+    她需要知道现在几点(深夜/工作日会改变她的反应),也需要知道隔了多久——
+    沉默三天后开口和三分钟后接着说,是两种完全不同的场合。
+
+    仅在跨越 SESSION_GAP_SEC 时输出第二行,复用 §6.2.2 的同一个常量:
+    同一场对话内部报"距上次 2 分钟"既是噪音,也会破坏本段的逐轮稳定性。
+    """
     now = now or datetime.now(ZoneInfo(settings.timezone))
-    return f"{now:%Y-%m-%d %H:%M} 周{WEEKDAYS[now.weekday()]}"
+    line = f"{now:%Y-%m-%d %H:%M} 周{WEEKDAYS[now.weekday()]}"
+    if last_ts is not None:
+        gap = int(now.timestamp()) - last_ts
+        if gap >= store.SESSION_GAP_SEC:
+            line += f"\n你们上次说话是{_humanize_gap(gap)}"
+    return line
 
 
 # --- 节点 -------------------------------------------------------------------
 
 
-def _load_sync() -> tuple[int, list[dict[str, str]]]:
+def _load_sync() -> tuple[int, list[dict[str, str]], int | None]:
     with store.tx() as conn:
+        # 顺序要紧:last_message_ts 必须在 current_session 之前读没关系,
+        # 但必须在本轮 add_message 之前——persist 才写库,这里是安全的。
+        last = store.last_message_ts(conn)
         sid = store.current_session(conn)
-        return sid, store.load_recent_messages(conn)
+        return sid, store.load_recent_messages(conn), last
 
 
 async def load_context(state: ChatState) -> ChatState:
@@ -76,16 +100,16 @@ async def load_context(state: ChatState) -> ChatState:
     facts / episodes / summaries 的接入分别在 M3 / M4。
     """
     try:
-        sid, history = await asyncio.to_thread(_load_sync)
-        return {"session_id": sid, "history": history}
+        sid, history, last_ts = await asyncio.to_thread(_load_sync)
+        return {"session_id": sid, "history": history, "last_ts": last_ts}
     except sqlite3.Error as e:
         # §6.2:降级为空记忆继续,不中断对话
         print(f"[chat] load_context 失败,降级为空历史: {e}")
-        return {"session_id": 0, "history": []}
+        return {"session_id": 0, "history": [], "last_ts": None}
 
 
 async def build_prompt(state: ChatState) -> ChatState:
-    system = builder.build_system(time_ctx=time_ctx())
+    system = builder.build_system(time_ctx=time_ctx(last_ts=state.get("last_ts")))
     prompt = builder.build_messages(system, state.get("history", []), state["user_input"])
     return {"system": system, "prompt": prompt}
 

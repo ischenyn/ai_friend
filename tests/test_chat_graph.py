@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -110,3 +112,31 @@ def test_time_ctx_不含元词汇():
     """§7.2:她说出来的词大多来自 system prompt。"""
     s = chat.time_ctx()
     assert "周" in s and len(s) <= 50
+
+
+def test_同一场对话内不报距上次对话():
+    """§6.2.2 同一常量:间隔内属同一场对话,报"距上次 2 分钟"是噪音,
+    且会破坏本段的逐轮稳定性。"""
+    now = datetime.now(ZoneInfo(settings.timezone))
+    s = chat.time_ctx(now, last_ts=int(now.timestamp()) - 120)
+    assert "上次说话" not in s
+
+
+def test_跨会话报出间隔且不超预算():
+    now = datetime.now(ZoneInfo(settings.timezone))
+    for gap, want in ((3 * 3600, "3小时前"), (2 * 86400, "2天前")):
+        s = chat.time_ctx(now, last_ts=int(now.timestamp()) - gap)
+        assert f"你们上次说话是{want}" in s
+        assert len(s) <= 50, "§7.1 第 8 段上限"
+
+
+async def test_首轮无历史时不出现上次对话(db, monkeypatch):
+    sent: list = []
+
+    async def _spy(messages, **kw):
+        sent.append(messages)
+        return llm.LLMResult("嗯", "qwen-plus", 100, 10, 0, 300)
+
+    monkeypatch.setattr(chat.llm, "chat", _spy)
+    await chat.reply_to("你好")
+    assert "上次说话" not in sent[0][0]["content"], "空段整段省略(§7.1.1)"

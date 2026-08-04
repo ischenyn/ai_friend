@@ -53,6 +53,9 @@ class ChatState(TypedDict, total=False):
     reply: str
     error: str
     meta: dict[str, Any]
+    # 标注入口(§9.2)靠这两个 id 定位"标哪一条"。generate 失败时不产出。
+    message_id: int
+    generation_id: int
 
 
 def _humanize_gap(sec: int) -> str:
@@ -133,7 +136,7 @@ async def generate(state: ChatState) -> ChatState:
     }
 
 
-def _persist_sync(state: ChatState) -> None:
+def _persist_sync(state: ChatState) -> tuple[int, int] | None:
     """一次事务写完 messages×2 + generations×1(§6.2)。
 
     generate 失败时仍写用户那条消息:用户真说过的话丢掉,比历史里留一条
@@ -144,11 +147,11 @@ def _persist_sync(state: ChatState) -> None:
         sid = state.get("session_id") or store.current_session(conn, now)
         store.add_message(conn, sid, "user", state["user_input"], ts=now)
         if state.get("error"):
-            return
+            return None
         reply = state.get("reply", "")
         mid = store.add_message(conn, sid, "assistant", reply, ts=now)
         # §9.1:prompt 含当时的记忆/关系/心情,事后无法重建,必须生成同刻落库
-        store.save_generation(
+        gid = store.save_generation(
             conn,
             message_id=mid,
             prompt_messages=state["prompt"],
@@ -157,15 +160,19 @@ def _persist_sync(state: ChatState) -> None:
             persona_version=store.sync_persona(conn, builder.load_persona()),
             ts=now,
         )
+        return mid, gid
 
 
 async def persist(state: ChatState) -> ChatState:
     """§6.2:落库失败只记日志。回复此刻已经在用户手里了,不能因为写库失败就撤回。"""
     try:
-        await asyncio.to_thread(_persist_sync, state)
+        ids = await asyncio.to_thread(_persist_sync, state)
     except sqlite3.Error as e:
         print(f"[chat] persist 失败(回复已发出,仅丢失记录): {e}")
-    return {}
+        return {}
+    if ids is None:  # generate 失败,没有可标注的东西
+        return {}
+    return {"message_id": ids[0], "generation_id": ids[1]}
 
 
 # --- 组图 -------------------------------------------------------------------

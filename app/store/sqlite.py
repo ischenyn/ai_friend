@@ -44,9 +44,37 @@ def tx(path: Path | None = None) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+# 建表后需要补的列。key 为表名,value 为 (列名, 类型定义)。
+#
+# 迁移原则:**只允许 ADD COLUMN,禁止任何会改写或删除既有行的迁移。**
+# 真正会毁掉不可再生数据(§1.4)的是后者;ADD COLUMN 不碰既有行,新列一律 NULL。
+# CREATE TABLE IF NOT EXISTS 对已存在的表是空操作,加列只能走这里。
+_ADDED_COLUMNS: dict[str, list[tuple[str, str]]] = {
+    "preferences": [("generation_id", "INTEGER")],
+}
+
+# 建在补出来的列上的索引。**不能写进 schema.sql**——那个文件由 executescript
+# 整体执行,而补列在其后,老库跑到 CREATE INDEX 时该列还不存在,直接报错。
+# 新库不会暴露这个问题(建表时列就在),所以它只在升级路径上炸。
+_ADDED_INDEXES: list[str] = [
+    "CREATE INDEX IF NOT EXISTS idx_pref_gen ON preferences(generation_id)",
+]
+
+
+def _ensure_columns(conn: sqlite3.Connection) -> None:
+    for table, cols in _ADDED_COLUMNS.items():
+        have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, decl in cols:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+    for sql in _ADDED_INDEXES:
+        conn.execute(sql)
+
+
 def init_db(path: Path | None = None) -> None:
     with tx(path) as conn:
         conn.executescript(SCHEMA.read_text(encoding="utf-8"))
+        _ensure_columns(conn)
 
 
 # --- 会话 -------------------------------------------------------------------
@@ -162,6 +190,76 @@ def save_generation(
         ),
     )
     return int(cur.lastrowid)
+
+
+# --- 标注(§9)-----------------------------------------------------------
+
+
+def save_preference(
+    conn: sqlite3.Connection,
+    *,
+    generation_id: int,
+    label: str,
+    chosen: str | None,
+    ts: int | None = None,
+) -> int:
+    """写一条偏好标注。§9 是阶段二成立的前提,本表永久保留。
+
+    **prompt_json 从 generations 逐字拷贝,调用方不得自行拼装。**
+    标注时刻可能已经过了很久,人设卡改过、记忆变过,重新拼出来的 prompt
+    和当时实际发出的不是同一个东西——而 §9.1 的全部意义就在那一刻的快照。
+    把入参收窄到 generation_id,调用方就没有机会传错。
+
+    label=good 时 chosen 传原回复(§9.2);仅踩不改写时 chosen 传 None。
+    """
+    row = conn.execute(
+        "SELECT prompt_json, reply FROM generations WHERE id=?", (generation_id,)
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"generation {generation_id} 不存在,无法标注")
+    cur = conn.execute(
+        """
+        INSERT INTO preferences (generation_id, prompt_json, rejected, chosen, label, ts)
+        VALUES (?,?,?,?,?,?)
+        """,
+        (
+            generation_id,
+            row["prompt_json"],
+            row["reply"],
+            chosen,
+            label,
+            ts or int(time.time()),
+        ),
+    )
+    return int(cur.lastrowid)
+
+
+def revise_message(conn: sqlite3.Connection, message_id: int, content: str) -> None:
+    """§9.3:改写直接覆盖 messages.content,原回复只留在 preferences。
+
+    效果是她的上下文窗口里永远只有"被认可的她",下一轮读到的历史就是你要的版本。
+    这是个正反馈,一个月内即可观察到生成质量改善,不必等阶段二。
+
+    代价是历史与"实际发生过的对话"有出入。这是刻意的,不是数据损坏。
+    """
+    conn.execute(
+        "UPDATE messages SET content=?, revised=1 WHERE id=?", (content, message_id)
+    )
+
+
+def is_annotated(conn: sqlite3.Connection, generation_id: int) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM preferences WHERE generation_id=? LIMIT 1", (generation_id,)
+    ).fetchone()
+    return row is not None
+
+
+def label_counts(conn: sqlite3.Connection) -> dict[str, int]:
+    """§9.5:踩赞比例本身就是指标——持续下降至平台期即可进入阶段二。"""
+    rows = conn.execute(
+        "SELECT label, COUNT(*) n FROM preferences GROUP BY label"
+    ).fetchall()
+    return {r["label"]: int(r["n"]) for r in rows}
 
 
 def stats(conn: sqlite3.Connection) -> dict[str, Any]:

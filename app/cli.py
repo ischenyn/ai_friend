@@ -17,12 +17,58 @@ from app.prompt import builder
 from app.store import sqlite as store
 
 HELP = """\
-/reload  重新读取 persona.md 与 constraints.md(改完人设卡不用重启)
-/prompt  打印上一轮实际发出的 system prompt
-/stats   库里现在有多少数据
-/help    这些
-/quit    退出
+标注(§9,阶段二的命根子)
+  /good          这句对。记一条 label=good
+  /bad <改写>    这句不对,她该这么说。改写会覆盖历史里那句(§9.3)
+  /bad           只记一笔踩,不改写。用于"说不上来哪不对"
+
+其他
+  /reload  重新读取 persona.md 与 constraints.md(改完人设卡不用重启)
+  /prompt  打印上一轮实际发出的 system prompt
+  /stats   库里现在有多少数据
+  /help    这些
+  /quit    退出
+
+标注纪律(§9.4,不守数据会废)
+  · 改写要写成【她该说的那句原话】,不是"太冷淡了"这类评语——
+    元评价没法当训练数据,chosen 那一栏要的是能直接说出口的话
+  · 凭第一反应,不推敲。琢磨十分钟改出来的往往是你的理想台词,不是她的
+  · 情绪不佳时不标注
+  · 每天 3-5 条就够(§9.5)。贪多第三天就废了
 """
+
+
+def _annotate(last: chat.ChatState, label: str, chosen: str | None) -> str:
+    """把上一轮写进 preferences;label=bad 且给了改写时,同时覆盖历史(§9.3)。
+
+    一次事务:标注与回写必须同生共死。只写了 preferences 而历史没改,
+    她下一轮会继续读到那句被否掉的话;只改了历史而标注没落,训练数据就少了一条。
+    """
+    gid = last.get("generation_id")
+    if not gid:
+        return "上一轮没有可标注的内容(还没说话,或者那轮生成失败了)"
+
+    with store.tx() as conn:
+        if store.is_annotated(conn, gid):
+            return "这一轮标过了。想改判断的话,下一轮再说 —— 重复标注会让同一份 prompt 出现两次"
+        store.save_preference(
+            conn,
+            generation_id=gid,
+            label=label,
+            chosen=chosen if label == "bad" else last.get("reply", ""),
+        )
+        if label == "bad" and chosen:
+            store.revise_message(conn, last["message_id"], chosen)
+        counts = store.label_counts(conn)
+
+    total = sum(counts.values())
+    bad_rate = counts.get("bad", 0) / total if total else 0
+    tail = f"累计 {total} 条,踩率 {bad_rate:.0%}"  # §9.5:这个比例本身是指标
+    if label == "good":
+        return f"记下了。{tail}"
+    if chosen:
+        return f"记下了,历史里那句已替换成你写的。{tail}"
+    return f"记下了(未改写)。{tail}"
 
 
 def _banner() -> None:
@@ -64,7 +110,13 @@ async def main() -> int:
             continue
         if text == "/stats":
             with store.tx() as conn:
-                print(store.stats(conn), end="\n\n")
+                print(store.stats(conn) | {"标注": store.label_counts(conn)}, end="\n\n")
+            continue
+        if text == "/good":
+            print(_annotate(last, "good", None), end="\n\n")
+            continue
+        if text == "/bad" or text.startswith("/bad "):
+            print(_annotate(last, "bad", text[5:].strip() or None), end="\n\n")
             continue
 
         last = await chat.reply_to(text)

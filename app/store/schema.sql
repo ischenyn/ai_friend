@@ -80,10 +80,14 @@ CREATE INDEX IF NOT EXISTS idx_gen_msg ON generations(message_id);
 
 -- 偏好标注(阶段二命根子)。永久保留,generations 7 天未标注即删。
 CREATE TABLE IF NOT EXISTS preferences (
-    id          INTEGER PRIMARY KEY,
-    prompt_json TEXT NOT NULL,
-    rejected    TEXT,                   -- 原回复
-    chosen      TEXT,                   -- 用户改写;label=good 时等于原回复
-    label       TEXT NOT NULL,          -- good | bad
-    ts          INTEGER NOT NULL
+    id            INTEGER PRIMARY KEY,
+    generation_id INTEGER,              -- 指回 generations。不加外键:
+                                        -- generations 是 7 天临时表,引用悬空是预期行为
+    prompt_json   TEXT NOT NULL,        -- 从 generations 逐字拷贝,不重新拼(§9.1)
+    rejected      TEXT,                 -- 原回复
+    chosen        TEXT,                 -- 用户改写;label=good 时等于原回复;仅踩不改写时为 NULL
+    label         TEXT NOT NULL,        -- good | bad
+    ts            INTEGER NOT NULL
 );
+-- 注意:generation_id 上的索引不在这里建。本文件由 executescript 整体执行,
+-- 而补列发生在其后,老库跑到这句时该列还不存在。见 sqlite.py 的 _ADDED_INDEXES。

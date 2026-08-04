@@ -89,3 +89,102 @@ def test_生成快照可原样还原_prompt(db):
 
 def test_stats_不炸(db):
     assert store.stats(db)["messages"] == 0
+
+
+# --- 标注(§9)-----------------------------------------------------------
+
+
+def _one_generation(db, reply="嗯"):
+    s = store.current_session(db)
+    mid = store.add_message(db, s, "assistant", reply)
+    gid = store.save_generation(
+        db, message_id=mid, prompt_messages=[{"role": "system", "content": "人格"}],
+        reply=reply, model="qwen-plus", persona_version=1,
+    )
+    return mid, gid
+
+
+def test_标注的_prompt_逐字来自快照而非重拼(db):
+    """§9.1:标注可能发生在很久之后,那时人设卡与记忆都变了。
+    prompt 必须是当时那一份,否则阶段二训练数据是假的。"""
+    import json
+
+    _, gid = _one_generation(db)
+    pid = store.save_preference(db, generation_id=gid, label="good", chosen="嗯")
+    gen = db.execute("SELECT prompt_json FROM generations WHERE id=?", (gid,)).fetchone()
+    pref = db.execute("SELECT prompt_json, rejected FROM preferences WHERE id=?", (pid,)).fetchone()
+    assert pref["prompt_json"] == gen["prompt_json"]
+    assert pref["rejected"] == "嗯", "rejected 必须是原回复"
+
+
+def test_改写覆盖历史并置_revised(db):
+    """§9.3:她的上下文窗口里永远只有"被认可的她"。"""
+    mid, gid = _one_generation(db, "嗯。")
+    store.save_preference(db, generation_id=gid, label="bad", chosen="回来了？路上顺利吗")
+    store.revise_message(db, mid, "回来了？路上顺利吗")
+    row = db.execute("SELECT content, revised FROM messages WHERE id=?", (mid,)).fetchone()
+    assert row["content"] == "回来了？路上顺利吗" and row["revised"] == 1
+    assert store.load_recent_messages(db)[-1]["content"] == "回来了？路上顺利吗", "读取侧无需感知 revised"
+    old = db.execute("SELECT rejected FROM preferences").fetchone()
+    assert old["rejected"] == "嗯。", "原回复只留在 preferences"
+
+
+def test_仅踩不改写时_chosen_为空(db):
+    _, gid = _one_generation(db)
+    store.save_preference(db, generation_id=gid, label="bad", chosen=None)
+    assert db.execute("SELECT chosen FROM preferences").fetchone()["chosen"] is None
+
+
+def test_已标注可判定(db):
+    _, gid = _one_generation(db)
+    assert not store.is_annotated(db, gid)
+    store.save_preference(db, generation_id=gid, label="good", chosen="嗯")
+    assert store.is_annotated(db, gid), "§4.1 的 7 天清理靠它判断哪条还没标"
+
+
+def test_标注不存在的快照要报错(db):
+    with pytest.raises(ValueError):
+        store.save_preference(db, generation_id=999, label="good", chosen="x")
+
+
+def test_踩赞比例可统计(db):
+    for label in ("good", "good", "bad"):
+        _, gid = _one_generation(db)
+        store.save_preference(db, generation_id=gid, label=label, chosen="x")
+    assert store.label_counts(db) == {"good": 2, "bad": 1}  # §9.5 的指标
+
+
+def test_加列迁移幂等(db, tmp_path):
+    """只允许 ADD COLUMN。重复 init 不得报错,也不得影响既有数据。"""
+    _, gid = _one_generation(db)
+    store.save_preference(db, generation_id=gid, label="good", chosen="嗯")
+    db.commit()
+    store.init_db(tmp_path / "t.db")
+    store.init_db(tmp_path / "t.db")
+    with store.tx(tmp_path / "t.db") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM preferences").fetchone()[0] == 1
+
+
+def test_老库升级路径(tmp_path):
+    """新库测不出迁移问题——建表时列就在。只有老库会走 ALTER 分支,
+    而索引若写在 schema.sql 里,老库跑到那句时列还不存在,直接报错。"""
+    p = tmp_path / "old.db"
+    with store.tx(p) as conn:  # 造一个 generation_id 之前的旧 preferences 表
+        conn.execute(
+            "CREATE TABLE preferences (id INTEGER PRIMARY KEY, prompt_json TEXT NOT NULL,"
+            " rejected TEXT, chosen TEXT, label TEXT NOT NULL, ts INTEGER NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO preferences (prompt_json, label, ts) VALUES ('[]','good',1)"
+        )
+
+    store.init_db(p)
+
+    with store.tx(p) as conn:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(preferences)")}
+        assert "generation_id" in cols
+        row = conn.execute("SELECT generation_id, label FROM preferences").fetchone()
+        assert row["label"] == "good", "既有行必须原样保留"
+        assert row["generation_id"] is None, "补出来的列对既有行为 NULL"
+        idx = {r["name"] for r in conn.execute("PRAGMA index_list(preferences)")}
+        assert "idx_pref_gen" in idx

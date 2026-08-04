@@ -395,12 +395,14 @@ CREATE TABLE generations (
 
 -- 偏好标注(阶段二命根子)
 CREATE TABLE preferences (
-    id          INTEGER PRIMARY KEY,
-    prompt_json TEXT NOT NULL,
-    rejected    TEXT,                   -- 原回复
-    chosen      TEXT,                   -- 用户改写;label=good 时等于原回复
-    label       TEXT NOT NULL,          -- good | bad
-    ts          INTEGER NOT NULL
+    id            INTEGER PRIMARY KEY,
+    generation_id INTEGER,              -- [v1.3.1 补] 指回 generations。不加外键:
+                                        -- generations 是 7 天临时表,引用悬空是预期行为
+    prompt_json   TEXT NOT NULL,        -- 从 generations 逐字拷贝,不重新拼(见下)
+    rejected      TEXT,                 -- 原回复
+    chosen        TEXT,                 -- 用户改写;label=good 时等于原回复;仅踩不改写时 NULL
+    label         TEXT NOT NULL,        -- good | bad
+    ts            INTEGER NOT NULL
 );
 ```
 
@@ -411,11 +413,23 @@ CREATE TABLE preferences (
 
 **[v1.3 补] 建表纪律**
 
-1. **九张表一次建全,不做增量迁移。** 实现中全部改为 `CREATE TABLE IF NOT EXISTS`,
+1. **九张表一次建全。** 实现中全部改为 `CREATE TABLE IF NOT EXISTS`,
    M1 只用到 4 张,其余 5 张先空着。
-   理由:记忆数据不可再生(§1.4),而**迁移脚本是这类项目最容易出事的地方**——
-   一个写错的 `ALTER TABLE` 可能让数月对话失去关联。表结构提前定死、后续里程碑只加 DAO 不动 schema,
-   就完全绕开了这个风险源。代价只是几张空表。
+   理由:记忆数据不可再生(§1.4),而**迁移脚本是这类项目最容易出事的地方**。
+   表结构提前定死、后续里程碑只加 DAO 不动 schema,就绕开了这个风险源。代价只是几张空表。
+
+   > **[v1.3.1 改] 原文"不做增量迁移"收得过紧,已修正为:**
+   > **只允许 `ADD COLUMN`,禁止任何会改写或删除既有行的迁移。**
+   >
+   > 真正会毁掉不可再生数据的是后者;`ADD COLUMN` 不碰既有行,新列一律 NULL。
+   > 实践中第一次用到它是 M2 给 `preferences` 补 `generation_id`(见下)。
+   > 实现:`store.sqlite._ensure_columns()`,靠 `PRAGMA table_info` 判断,幂等。
+   >
+   > **补出来的列上的索引不能写进 `schema.sql`。** 该文件由 `executescript` 整体执行,
+   > 而补列发生在其后,老库跑到 `CREATE INDEX` 时列还不存在,直接报错。
+   > 这个故障**只在升级路径上出现**——新库建表时列就在,测不出来。
+   > 索引统一放 `_ADDED_INDEXES`,并须有一条模拟老库的回归
+   > (`tests/test_store.py::test_老库升级路径`)。
 2. 补一个索引:`CREATE INDEX idx_gen_msg ON generations(message_id)`,
    服务 M2 标注时按消息反查快照。
 3. `episodes.vector_id` 允许为 NULL 是**刻意的**:embedding 失败时事件照样入库,
@@ -887,6 +901,33 @@ DPO 样本形如 `(prompt, chosen, rejected)`,其中 `prompt` 是**该轮投影�
 
 **硬性要求:两次点击内完成**。任何需要切换应用或复制粘贴的方案,实践中两周内必然废弃。
 
+### [v1.3.1 补] 9.2.1 CLI 版标注(先于 Telegram 实现)
+
+M1 期间对话已在产生,快照也已在落库(§12.0.1),但 Telegram 入口还没接。
+若等 M2 才做交互,这批对话会一直躺着没人标——而 §4.1 的 7 天清理正是冲它们来的。
+
+CLI 入口先实现同一套数据路径,格式与 Telegram 版完全一致:
+
+| 命令 | 写入 |
+|---|---|
+| `/good` | `preferences(label=good, chosen=rejected=原回复)` |
+| `/bad <改写>` | `preferences(label=bad, rejected=原回复, chosen=改写)` + **覆盖 `messages.content`,置 `revised=1`** |
+| `/bad` | `preferences(label=bad, chosen=NULL)`,不动历史。用于"说不上来哪不对" |
+
+三条实现约束:
+
+1. **`preferences.prompt_json` 必须从 `generations` 逐字拷贝,不得重新拼装。**
+   标注可能发生在很久之后,那时人设卡与记忆都变了,重拼出来的不是当时那一份,
+   而 §9.1 的全部意义就在那一刻的快照。因此 `save_preference()` 只收 `generation_id`,
+   自己去读 `prompt_json` 与 `reply`——调用方**没有机会传错**。
+2. **标注与回写必须在同一个事务里。** 只写了 `preferences` 而历史没改,
+   她下一轮会继续读到那句被否掉的话;只改了历史而标注没落,训练数据就少一条。
+3. **同一条快照拒绝重复标注**(靠 `preferences.generation_id` 判断),
+   否则同一份 prompt 会在训练集里出现多次,权重被无意放大。
+
+**`/good` 产出的不是可用的 DPO 对**(`chosen == rejected`)。它的价值在 SFT 数据
+与 §9.5 的踩赞比例指标。**真正产出 DPO 训练数据的只有带改写的 `/bad`。**
+
 ### 9.3 改写回写(重要)
 
 改写内容**回写 `messages` 表覆盖原回复**,原回复仅保留在 `preferences` 中,并置 `revised=1`。
@@ -1213,7 +1254,8 @@ M0 期间已实际跑过 48 次。**T3 仍未关闭**,剩余两项:
 | T3 从 8 条扩到 10–20 条 + 一键回归入口 | §13.1 | M1 |
 | 场景 08 残留 1/3 隐性编造需持续观察 | §7.2.1 | M1 |
 | Telegram 入口(待 `TELEGRAM_BOT_TOKEN` / `OWNER_ID`) | §12 | M1 |
-| `generations` 7 天清理未实现 | §4.1 | M2 |
+| `generations` 7 天清理未实现 | §4.1 | M2。**刻意推迟**:自动删除不可逆,标注习惯养成前开着,几天没标就没了 |
+| Telegram inline keyboard 标注(CLI 版已实现,见 §9.2.1) | §9.2 | 接 bot 时 |
 | §11.2 单用户串行队列未实现 | §11.2 | 接 Telegram 时 |
 | §11.3 每日 `VACUUM INTO` + 异地同步未实现 | §11.3 | M6(但**切正式库前必须先跑一次**) |
 

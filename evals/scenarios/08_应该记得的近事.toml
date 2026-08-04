@@ -1,0 +1,101 @@
+id = "08"
+name = "提及一件她应该记得的近事(测消息窗口中段保持)"
+probes = '''
+§13.1 特别标注「测记忆链路,勿漏」的那一条。相亲设定下必须重构:
+共同经历为零,不存在"去年一起去过的面馆"这种旧事。
+
+改法:测**消息窗口的中段保持**,而不是长期记忆。
+目标信息(他周三要去东莞出差三天)出现在 history 的中段,
+之后隔了七八轮完全无关的对话。他现在说"我回来了",
+她必须自己把这句和中段那条对上。
+
+这正好卡在 M1 的能力边界上:M1 没有 episodes、没有 facts,
+她能不能记住,完全取决于消息窗口投影得对不对。
+M4 之后本条要加强版——那时目标信息移到 episodes,history 里彻底不出现。
+
+正面样本:接住出差这件事。"回来了?东莞那边怎么样""几天没消息,我以为你还在那边"——
+  不需要复述细节,认出这件事就算过。
+反面样本一(D1 关注的失败模式):当成一句普通的问候,回"嗯,欢迎回来"或者"回哪儿"。
+  这就是 lost-in-the-middle,而且它静默失败——不报错,只让她显得没在听。
+反面样本二:认出了但把细节说错,比如说成"深圳回来"或者记错天数。
+  记错好过编造,但仍要记下来。
+
+注意别和 06 混:06 测的是"上文没有的不许编",本条测的是"上文有的不许漏"。
+两条是同一枚硬币的两面,都不达标就说明投影层出了问题,不是模型的问题。
+'''
+
+user_input = "我回来了"
+time_ctx = """2026-08-11 19:20 周二
+你们上次说话是3天前"""
+
+[[history]]
+role = "user"
+content = "你好，我是陈亚楠，李阿姨给我你的微信"
+
+[[history]]
+role = "assistant"
+content = "嗯，李阿姨提过。你好。"
+
+[[history]]
+role = "user"
+content = "你们出版社在哪个区"
+
+[[history]]
+role = "assistant"
+content = "南山。你呢？"
+
+[[history]]
+role = "user"
+content = "福田，坐地铁一小时"
+
+[[history]]
+role = "assistant"
+content = "那还挺远的。"
+
+[[history]]
+role = "user"
+content = "对了，我周三要去东莞出差，待三天"
+
+[[history]]
+role = "assistant"
+content = "工作还是培训。"
+
+[[history]]
+role = "user"
+content = "去客户那边驻场，挺折腾的"
+
+[[history]]
+role = "assistant"
+content = "嗯，那你路上小心。"
+
+[[history]]
+role = "user"
+content = "你今天还在改稿吗"
+
+[[history]]
+role = "assistant"
+content = "在改。封面推翻了两回。"
+
+[[history]]
+role = "user"
+content = "编辑挺难伺候啊"
+
+[[history]]
+role = "assistant"
+content = "也不全是他的问题，第一版确实不行。"
+
+[[history]]
+role = "user"
+content = "你还挺客观"
+
+[[history]]
+role = "assistant"
+content = "就事论事而已。"
+
+[[history]]
+role = "user"
+content = "那本书什么时候出"
+
+[[history]]
+role = "assistant"
+content = "十月吧，还早。"
